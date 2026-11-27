@@ -1,30 +1,44 @@
 use crate::backoff::BackoffCounter;
 use crate::config::S2cOptions;
 use crate::context::Context;
-use crate::fsm::FsmState::Stopped;
+use crate::error::S2cError;
+use crate::fsm::FsmState::{Leader, Stopped};
+use crate::fsm::Source::{External, Local};
 use crate::log::S2cLog;
 use crate::network::client::{MessageReader, S2cClient};
 use crate::network::error::ClientError;
 use crate::network::group_server::S2cMessageEnvelope;
 use crate::network::server::S2cServer;
+use crate::object_read_write::ObjectReadWrite;
 use crate::paths::KeysResolver;
-use crate::proto::io::s2c_message::Body;
-use crate::proto::io::s2c_message::Body::Follow;
-use crate::proto::io::{
-    Batch, BatchEntry, LeaderState, LogEntry, NodeIdentity, NotLeaderError, ReplicateResponse,
-    S2cMessage, StateRequest,
+use crate::proto::s2c::s2c_message::Body::Follow;
+use crate::proto::s2c::{self, s2c_message};
+use crate::{
+    proto::s2c::{
+        Batch, BatchEntry, FollowResponse, LeaderState, LogEntry, NodeIdentity, ReplicateResponse,
+        S2cMessage,
+    },
+    replicator::Replicator,
 };
-use crate::replicator::Replicator;
-use crate::sync_queue::ReplicateQueue;
-use object_store::{Error, ObjectStore};
-use prost::Message;
+use futures::stream::BoxStream;
+use futures::{StreamExt, TryStreamExt};
+use object_store::Error;
+use object_store::path::Path;
+use prost::{Message, bytes::BytesMut};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::mpsc::{Receiver, Sender, UnboundedReceiver, UnboundedSender};
 use tokio::time::{Instant, timeout};
 use tokio_util::bytes::Bytes;
 use tracing::{debug, error};
 use uuid::Uuid;
+
+enum Source {
+    External,
+    Local,
+}
 
 enum FsmState {
     NotJoined,
@@ -33,67 +47,85 @@ enum FsmState {
     Stopped, // End state
 }
 
+enum S2cEvent {
+    SnapshotReady {
+        payload: (BoxStream<'static, Result<Bytes, S2cError>>, u64),
+        commit_index: u64,
+    },
+    LogEntryCommitted {
+        entry: LogEntry,
+    },
+    CommitIndexResponse {
+        idx: u64,
+    },
+}
+
 pub type MessageReaderFactory = Arc<dyn Fn() -> MessageReader + Send + Sync>;
 
 struct Fsm {
-    state: FsmState,
+    state: Arc<FsmState>,
     s2c_options: &'static S2cOptions,
-    server: &'static S2cServer,
-    client: &'static S2cClient,
+    server: S2cServer,
+    client: S2cClient,
     local_requests_tx: UnboundedSender<S2cMessageEnvelope>,
     local_requests_tr: UnboundedReceiver<S2cMessageEnvelope>,
     requests_tx: Sender<S2cMessageEnvelope>,
     requests_tr: Receiver<S2cMessageEnvelope>,
-    sync_queue: ReplicateQueue,
     bucket: String,
     group: String,
-    node_identity: &'static NodeIdentity,
+    node_identity_arc: Arc<NodeIdentity>,
+    node_identity: NodeIdentity,
     message_reader_factory: MessageReaderFactory,
     s2c_log: Arc<S2cLog>,
-    keys_resolver: KeysResolver,
-    object_store: Arc<dyn ObjectStore>,
+    keys_resolver: Arc<KeysResolver>,
+    object_read_write: Arc<ObjectReadWrite>,
     missed_heartbeats: u32,
     commit_index: u64,
     apply_index: u64,
     epoch: u64,
     context: &'static Context,
-    followers: Vec<Replicator>,
+    replicators: HashMap<NodeIdentity, Replicator>,
     commit_index_tx: tokio::sync::watch::Sender<u64>,
+    commands_tx: Sender<S2cEvent>,
+    commands_rx: Receiver<S2cEvent>,
 }
 
 impl Fsm {
     pub fn new(
         group: String,
-        server: &'static S2cServer,
-        client: &'static S2cClient,
+        server: S2cServer,
+        client: S2cClient,
         local_tx: UnboundedSender<S2cMessageEnvelope>,
         local_tr: UnboundedReceiver<S2cMessageEnvelope>,
         tx: Sender<S2cMessageEnvelope>,
         tr: Receiver<S2cMessageEnvelope>,
         s2c_options: &'static S2cOptions,
-        node_identity: &'static NodeIdentity,
-        object_store: Arc<dyn ObjectStore>,
+        node_identity: NodeIdentity,
+        object_read_write: Arc<ObjectReadWrite>,
         bucket: String,
         message_reader_factory: MessageReaderFactory,
-        s2c_log: Arc<S2cLog>,
         context: &'static Context,
     ) -> Self {
         let (commit_index_tx, _) = tokio::sync::watch::channel(0);
+        let s2c_log = S2cLog::new(object_read_write.clone(), group.clone(), s2c_options);
+
+        let (commands_tx, commands_rx) =
+            tokio::sync::mpsc::channel(s2c_options.max_pending_commands);
         Self {
             bucket,
-            state: FsmState::NotJoined,
+            state: Arc::from(FsmState::NotJoined),
             server,
             client,
             local_requests_tx: local_tx,
             local_requests_tr: local_tr,
             requests_tx: tx,
             requests_tr: tr,
-            sync_queue: ReplicateQueue::new(s2c_options.max_batches_pending_for_apply as usize),
             s2c_options,
-            object_store,
+            object_read_write,
             group: group.clone(),
-            s2c_log,
-            keys_resolver: KeysResolver::new(group),
+            s2c_log: s2c_log.into(),
+            keys_resolver: KeysResolver::new(group).into(),
+            node_identity_arc: node_identity.clone().into(),
             node_identity,
             message_reader_factory,
             missed_heartbeats: 0,
@@ -101,71 +133,139 @@ impl Fsm {
             apply_index: 0,
             epoch: 0,
             context,
-            followers: Vec::new(),
+            replicators: HashMap::new(),
             commit_index_tx,
+            commands_rx,
+            commands_tx,
         }
     }
 
-    async fn start(&mut self) {
+    pub async fn start(&mut self) -> Result<(), S2cError> {
         loop {
-            match self.state {
-                FsmState::NotJoined => self.join().await,
-                FsmState::Follower => self.follower_loop().await,
-                FsmState::Leader => self.leader_loop().await,
-                FsmState::Stopped => break,
+            match *self.state {
+                FsmState::NotJoined => self.join().await?,
+                FsmState::Follower => self.follower_loop().await?,
+                FsmState::Leader => self.leader_loop().await?,
+                FsmState::Stopped => return Ok(()),
             }
         }
     }
 
-    async fn follower_loop(&mut self) {
+    async fn follower_loop(&mut self) -> Result<(), S2cError> {
+        tokio::select! {
+
+            re = Self::load_snapshot(
+                    &self.object_read_write,
+                    &self.keys_resolver,
+                    &self.commands_tx,
+                    self.apply_index,
+                    self.epoch
+                ) => {
+                self.apply_index = re?;
+            },
+
+            re = Self::drain_node_not_ready(
+                        &mut self.requests_tr,
+                        &mut self.local_requests_tr,
+                        &self.requests_tx,
+                        self.node_identity_arc.clone(),
+                        self.apply_index,
+                        &self.state
+                    ) => re?
+
+        }
+
         loop {
             match timeout(
                 Duration::from_millis(self.s2c_options.leader_heartbeat_timeout_ms),
-                self.requests_tr.recv(),
+                Self::next_req(&mut self.requests_tr, &mut self.local_requests_tr),
             )
             .await
             {
                 Err(_) => {
                     self.missed_heartbeats += 1;
                     if self.missed_heartbeats >= self.s2c_options.max_missed_heartbeats {
-                        self.state = FsmState::NotJoined;
-                        return;
+                        self.state = FsmState::NotJoined.into();
+                        return Ok(());
                     }
                 }
-                Ok(Some(mut msg)) => {
+                Ok((Some(mut msg), source)) => {
                     let mut s2c_message: Option<S2cMessage> = None;
                     match msg.s2c_message.body.take() {
-                        Some(Body::ReplicateRequest(replicate)) => {
+                        Some(s2c_message::Body::ReplicateRequest(replicate)) => {
                             self.missed_heartbeats = 0;
-                            let log_entry = LogEntry::decode(Bytes::from(replicate.log_entry))
-                                .expect("Invalid entry");
-                            if log_entry
+                            let log_entry = LogEntry::decode(Bytes::from(replicate.log_entry))?;
+
+                            let entry_commit_index = log_entry
                                 .leader_state
                                 .as_ref()
-                                .expect("invalid entry")
-                                .commit_index
-                                == self.sync_queue.last_received_index() + 1
-                            {
-                                self.sync_queue.put(log_entry);
+                                .ok_or_else(|| S2cError::InvalidProtobuf {
+                                    protobuf_str: format!("{:?}", log_entry),
+                                })?
+                                .commit_index;
+
+                            if entry_commit_index == self.apply_index + 1 {
+                                match self
+                                    .commands_tx
+                                    .try_send(S2cEvent::LogEntryCommitted { entry: log_entry })
+                                {
+                                    Ok(_) => {
+                                        self.apply_index = entry_commit_index;
+                                    }
+                                    Err(err) => match err {
+                                        TrySendError::Closed(_) => {
+                                            self.state = Stopped.into();
+                                            return Ok(());
+                                        }
+                                        TrySendError::Full(_) => {
+                                            // Ignore
+                                        }
+                                    },
+                                }
                             }
                             s2c_message = Some(S2cMessage {
                                 correlation_id: msg.s2c_message.correlation_id,
-                                body: Some(Body::ReplicateResponse(ReplicateResponse {
-                                    apply_index: self.sync_queue.last_received_index(),
-                                })),
+                                body: Some(s2c_message::Body::ReplicateResponse(
+                                    ReplicateResponse {
+                                        apply_index: self.apply_index,
+                                    },
+                                )),
                                 error: None,
                             });
                         }
-                        // These could come when the current node is still thought being leader by another node
-                        Some(Body::StateRequest { .. } | Body::Follow { .. }) => {
-                            s2c_message = Some(S2cMessage {
-                                correlation_id: msg.s2c_message.correlation_id,
-                                body: None,
-                                error: Some(crate::proto::io::s2c_message::Error::NotLeaderError(
-                                    NotLeaderError {},
-                                )),
-                            });
-                        }
+                        Some(
+                            s2c_message::Body::StateRequest { .. }
+                            | s2c_message::Body::ReadIndexRequest { .. },
+                        ) => match source {
+                            External => {
+                                s2c_message = Some(S2cMessage {
+                                    correlation_id: msg.s2c_message.correlation_id,
+                                    body: None,
+                                    error: Some(
+                                        crate::proto::s2c::s2c_message::Error::NotLeaderError(
+                                            s2c::NotLeaderError {},
+                                        ),
+                                    ),
+                                });
+                            }
+                            Local => s2c_message = Some(msg.s2c_message),
+                        },
+                        Some(s2c_message::Body::Follow { .. }) => match source {
+                            External => {
+                                s2c_message = Some(S2cMessage {
+                                    correlation_id: msg.s2c_message.correlation_id,
+                                    body: None,
+                                    error: Some(
+                                        crate::proto::s2c::s2c_message::Error::NotLeaderError(
+                                            s2c::NotLeaderError {},
+                                        ),
+                                    ),
+                                });
+                            }
+                            Local => {
+                                // May never happen
+                            }
+                        },
                         Some(_) => {
                             // ignore
                         }
@@ -173,199 +273,206 @@ impl Fsm {
                             error!("Message has no body {:?}", msg.s2c_message);
                         }
                     }
-                    if let Some(follower_response) = s2c_message {
-                        match self
-                            .requests_tx
-                            .send(S2cMessageEnvelope {
-                                s2c_message: follower_response,
-                                node_identity: Arc::from(self.node_identity.clone()),
-                            })
-                            .await
-                        {
-                            Ok(_) => {}
-                            Err(_) => {
-                                error!("failed sending response")
-                            }
-                        }
+                    if let Some(out_message) = s2c_message {
+                        // match self
+                        //     .client
+                        //     .send(out_message.encode(buf))
+                        //     .await
+                        // {
+                        //     Ok(_) => {}
+                        //     Err(_) => {
+                        //         error!("failed sending response")
+                        //     }
+                        // }
                     }
                 }
-                Ok(None) => {
+                Ok((None, _)) => {
                     debug!("In channel was closed. Ending FSM.");
-                    break;
+                    return Ok(());
                 }
             }
         }
     }
 
-    async fn leader_loop(&mut self) {
-        let mut acc: Vec<StateRequest> = Vec::new();
+    async fn leader_loop(&mut self) -> Result<(), S2cError> {
+        tokio::select! {
+            re = Self::drain_node_not_ready(
+                        &mut self.requests_tr,
+                        &mut self.local_requests_tr,
+                        &self.requests_tx,
+                        self.node_identity_arc.clone(),
+                        self.apply_index,
+                        &self.state
+                    ) => re?,
+
+            apply_index = Self::catch_up(&self.object_read_write,
+            &self.keys_resolver,
+            self.apply_index,
+            self.epoch,
+            &self.s2c_log,
+            &self.commands_tx,
+
+            ) => {self.apply_index = apply_index?}
+        };
+
+        // Lease configs should also be later loaded from the log
+        let leader_timeout =
+            self.s2c_options.lease_timeout + self.s2c_options.clock_drift_bound as u64 * 2;
+        if self.s2c_options.leader_lease {
+            if leader_timeout
+                > self.s2c_options.leader_heartbeat_timeout_ms
+                    * self.s2c_options.max_missed_heartbeats as u64
+            {
+                return Err(S2cError::InvalidLeaseTimeout);
+            }
+        }
+
+        let mut batch_entries = Vec::new();
         let flush_interval_nanos = Duration::from_millis(self.s2c_options.flush_interval_ms);
         let mut start = Instant::now();
         let batch_min_size = self.s2c_options.batch_min_count as usize;
-        // let
-        loop {
-            tokio::select! {
-                next = self.next() => {
-                    let body = next.map_or(None, |envelope| envelope.s2c_message.body);
-                    match body {
-                        Some(Follow(follow)) => {
-                            let mut replicator = Replicator::new(
-                                self.s2c_log.clone(),
-                                follow
-                                    .node_identity
-                                    .expect("Invalid follow request")
-                                    .clone(),
-                                self.s2c_options,
-                                self.context,
-                                Arc::new(self.message_reader_factory.clone()),
-                                follow.apply_index,
-                                self.commit_index_tx.subscribe(),
-                            );
-                            replicator.start().await;
-                            self.followers.push(replicator);
-                      },
-                    Some(Body::StateRequest(state_request)) => {
-                        acc.push(state_request);
-                    }
 
-                    Some(_) => {
-                        // Irrelevant - ignore
-                    }
-                    None => {
-                        error!("Unexpected empty body")
-                    }
-                    }
-                },
-            }
-            let mut due = Vec::new();
-            let elapsed = start.elapsed();
-            let remaining = flush_interval_nanos
-                .checked_sub(elapsed)
-                .unwrap_or(Duration::ZERO);
-            match timeout(remaining, self.next()).await {
-                Ok(received) => match received {
-                    Some(msg) => {
-                        due.push(msg);
-                    }
-                    None => {
-                        debug!("In channel was closed. Ending FSM.");
-                        break;
-                    }
-                },
+        let mut elapsed = start.elapsed();
+        let mut remaining = flush_interval_nanos
+            .checked_sub(elapsed)
+            .unwrap_or(Duration::ZERO);
+
+        let mut buf = BytesMut::with_capacity(1024 * 1024);
+        loop {
+            start = Instant::now();
+            match timeout(
+                remaining,
+                Self::next_req(&mut self.requests_tr, &mut self.local_requests_tr),
+            )
+            .await
+            {
+                Ok((Some(envelope), source)) => {
+                    self.handle_message_as_leader(envelope, &mut batch_entries)
+                        .await?;
+                }
+                Ok((None, _)) => {
+                    return Ok(());
+                }
                 Err(_) => {}
             }
-
-            while let Ok(msg) = self.local_requests_tr.try_recv() {
-                due.push(msg);
+            elapsed = start.elapsed();
+            // Drain remainings
+            while let Some(envelope) = self.try_next() {
+                self.handle_message_as_leader(envelope, &mut batch_entries)
+                    .await?;
             }
-            while let Ok(msg) = self.requests_tr.try_recv() {
-                due.push(msg);
-            }
-            for msg in due {
-                match msg.s2c_message.body {
-                    Some(Body::StateRequest(state_request)) => {
-                        acc.push(state_request);
-                    }
+            if start.elapsed().gt(&flush_interval_nanos) || batch_entries.len() > batch_min_size {
+                if !batch_entries.is_empty() {
+                    let batch = Batch {
+                        entries: std::mem::take(&mut batch_entries),
+                    };
+                    let commit_index = self.commit_index + 1;
+                    let log_entry = LogEntry {
+                        batch: Some(batch),
+                        leader_state: Some(LeaderState {
+                            epoch: self.epoch,
+                            commit_index,
+                            node_identity: Some(self.node_identity.clone()),
+                        }),
+                    };
 
-                    Some(_) => {
-                        // Irrelevant - ignore
-                    }
-                    None => {
-                        error!("Unexpected empty body")
+                    log_entry.encode(&mut buf)?;
+                    match self
+                        .s2c_log
+                        .append(commit_index, buf.split().freeze())
+                        .await
+                    {
+                        Ok(_) => {
+                            // Also updates replicators
+                            self.set_commit_index(commit_index);
+                            return Ok(());
+                        }
+                        Err(Error::AlreadyExists { .. }) => {
+                            // Another node took over leadership.
+                            self.state = FsmState::NotJoined.into();
+                            return Ok(());
+                        }
+                        Err(e) => {
+                            error!("Failed appending log entry. Stopping node. {:?}", e);
+                            self.state = Stopped.into();
+                            return Err(S2cError::ObjectStoreError(e.into()));
+                        }
                     }
                 }
-            }
 
-            if start.elapsed().gt(&flush_interval_nanos) || acc.len() > batch_min_size {
-                let mut entries = Vec::new();
-                acc.iter().for_each(|state_request| {
-                    let mut ve = vec![0; state_request.encoded_len()];
-                    state_request.encode(&mut ve).expect("Invalid entry");
-                    entries.push(BatchEntry {
-                        body: Bytes::from(ve),
-                        internal: false,
-                    });
-                });
-                let batch = Batch { entries };
-                let commit_index = self.commit_index + 1;
-                let log_entry = LogEntry {
-                    batch: Some(batch),
-                    leader_state: Some(LeaderState {
-                        epoch: self.epoch,
-                        commit_index,
-                        node_identity: Some(self.node_identity.clone()),
-                    }),
-                };
-                let log_entry_bytes = Bytes::from(log_entry.encode_to_vec());
-                match self
-                    .s2c_log
-                    .append(commit_index, log_entry_bytes.clone())
-                    .await
-                {
-                    Ok(_) => {
-                        self.set_commit_index(commit_index);
-                        acc.clear();
-                    }
-                    Err(Error::AlreadyExists { .. }) => {
-                        // Another node took over leadership.
-                        self.state = FsmState::NotJoined;
-                        return;
-                    }
-                    Err(e) => {
-                        error!("Failed appending log entry. Stopping node. {:?}", e);
-                        self.state = Stopped;
-                        return;
-                    }
-                }
-                start = Instant::now();
+                remaining = flush_interval_nanos
+                    .checked_sub(elapsed)
+                    .unwrap_or(Duration::ZERO);
             }
         }
     }
 
-    async fn next(&mut self) -> Option<S2cMessageEnvelope> {
+    async fn next_req(
+        requests_tr: &mut Receiver<S2cMessageEnvelope>,
+        local_requests_tr: &mut UnboundedReceiver<S2cMessageEnvelope>,
+    ) -> (Option<S2cMessageEnvelope>, Source) {
         let received = tokio::select! {
-            m = self.local_requests_tr.recv() => m,
-            m = self.requests_tr.recv() => m,
+            m = local_requests_tr.recv() => (m, Local),
+            m = requests_tr.recv() => (m, External),
         };
         received
     }
 
-    async fn join(&mut self) {
-        loop {
+    fn try_next(&mut self) -> Option<S2cMessageEnvelope> {
+        self.local_requests_tr
+            .try_recv()
+            .map_or_else(|_| self.requests_tr.try_recv(), |m| Ok(m))
+            .ok()
+    }
+
+    async fn follow_leader(&mut self, leader_identity: &NodeIdentity) -> Result<(), ClientError> {
+        self.client.close().await;
+        self.connect(&leader_identity).await?;
+        self.follow().await
+    }
+
+    async fn join(&mut self) -> Result<(), S2cError> {
+        while matches!(*self.state, FsmState::NotJoined) {
             match self.discover_leader_state().await {
-                Ok(Some(leader_state)) => {
-                    let leader_identity = leader_state.node_identity.expect("Invalid leader state");
-                    match self.connect(&leader_identity).await {
-                        Ok(_) => match self.follow(&leader_identity).await {
-                            Ok(_) => self.state = FsmState::Follower,
-                            Err(ClientError::WrongState { client_state }) => {
-                                error!("Wrong state {:?}", client_state)
-                            }
-                            Err(e) => {
-                                self.attempt_leadership().await;
-                            }
-                        },
-                        Err(ClientError::WrongState { client_state }) => {
-                            error!("Wrong state {:?}", client_state);
-                            return;
+                Ok(Some(mut leader_state)) => {
+                    let leader_identity = leader_state.node_identity.take().ok_or_else(|| {
+                        S2cError::InvalidProtobuf {
+                            protobuf_str: format!("{:?}", leader_state),
+                        }
+                    })?;
+                    match self.follow_leader(&leader_identity).await {
+                        Ok(_) => {
+                            self.state = FsmState::Follower.into();
+                            self.commit_index = leader_state.commit_index;
+                            self.epoch = leader_state.epoch;
+                            return Ok(());
+                        }
+                        Err(e @ ClientError::NotConnected { .. }) => {
+                            return Err(e.into());
                         }
                         Err(e) => {
-                            self.attempt_leadership().await;
+                            debug!("Couldn't follow leader because of client error {:?}", e)
                         }
                     }
+                    self.attempt_leadership().await.map_err(Arc::from)?;
                 }
                 Ok(None) => {
-                    self.attempt_leadership().await;
+                    self.attempt_leadership().await.map_err(Arc::from)?;
                 }
                 Err(e) => {
-                    error!("Non transient object store error {e}");
-                    break;
+                    self.state = Stopped.into();
+                    return Err(e);
                 }
             }
         }
+        Ok(())
     }
 
-    async fn attempt_leadership(&mut self) {
+    // async fn catch_up(&self) -> Result<(), S2cError> {
+    //
+    // }
+
+    async fn attempt_leadership(&mut self) -> Result<(), object_store::Error> {
         let (commit_index, epoch) = if self.commit_index > 0 {
             (self.commit_index + 1, self.epoch + 1)
         } else {
@@ -383,19 +490,19 @@ impl Fsm {
         let payload = Bytes::from(LogEntry::encode_to_vec(&log_entry));
         match self.s2c_log.append(commit_index, payload).await {
             Ok(_) => {
-                self.state = FsmState::Leader;
+                self.state = FsmState::Leader.into();
                 self.set_commit_index(commit_index);
                 self.epoch = epoch;
+                Ok(())
             }
-            Err(Error::AlreadyExists { .. }) => {}
+            Err(Error::AlreadyExists { .. }) => Ok(()),
             Err(e) => {
-                error!("Unexpected error {e}");
-                self.state = FsmState::Stopped;
+                return Err(e);
             }
         }
     }
 
-    async fn connect(&self, leader_identity: &NodeIdentity) -> Result<(), ClientError> {
+    async fn connect(&mut self, leader_identity: &NodeIdentity) -> Result<(), ClientError> {
         let mut connect_backoff = BackoffCounter::new(&self.s2c_options.retry);
         loop {
             match self.client.connect(&leader_identity).await {
@@ -413,14 +520,14 @@ impl Fsm {
         }
     }
 
-    async fn follow(&self, leader_identity: &NodeIdentity) -> Result<(), ClientError> {
+    async fn follow(&self) -> Result<(), ClientError> {
         let mut send_backoff = BackoffCounter::new(&self.s2c_options.retry);
         loop {
             let correlation_id = Uuid::new_v4().to_string();
             let payload = Bytes::from(
                 S2cMessage {
                     correlation_id: correlation_id.clone(),
-                    body: Some(Follow(crate::proto::io::Follow {
+                    body: Some(Follow(crate::proto::s2c::Follow {
                         node_identity: Some(self.node_identity.clone()),
                         apply_index: self.apply_index,
                         group_id: self.group.clone(),
@@ -431,11 +538,7 @@ impl Fsm {
             );
             match self
                 .client
-                .send(
-                    correlation_id,
-                    payload,
-                    self.s2c_options.network.connect_timeout_ms,
-                )
+                .send(payload, self.s2c_options.network.connect_timeout_ms)
                 .await
             {
                 // We ignore the response here, but usually it can be used to get the NodeSequenceNumber
@@ -452,28 +555,265 @@ impl Fsm {
         }
     }
 
-    async fn discover_leader_state(&self) -> Result<Option<LeaderState>, Arc<Error>> {
+    async fn discover_leader_state(&self) -> Result<Option<LeaderState>, S2cError> {
         match self.s2c_log.get_head().await {
             Ok(Some(head)) => match self.s2c_log.get_at(head).await {
-                Ok(Some(bytes)) => Ok(Some(parse_leader_state(bytes))),
-                // We panic here because this would be a fatal correctness error.
-                // The head should never be truncated
-                Ok(None) => panic!("Entry at head not found"),
-                Err(e) => Err(e),
+                Ok(Some(bytes)) => parse_leader_state(bytes).map(Option::Some),
+                Ok(None) => Err(S2cError::LeaderFenceNotFound),
+                Err(e) => Err(S2cError::ObjectStoreError(e)),
             },
             Ok(None) => Ok(None),
-            Err(e) => Err(Arc::from(e)),
+            Err(e) => Err(S2cError::ObjectStoreError(e.into())),
         }
     }
+
     fn set_commit_index(&mut self, commit_index: u64) {
         self.commit_index = commit_index;
-        self.commit_index_tx
-            .send(commit_index)
-            .expect("Commit index channel closed");
+        // Ignore channel closed error
+        let _ = self.commit_index_tx.send(commit_index);
+    }
+
+    async fn handle_message_as_leader(
+        &mut self,
+        mut envelope: S2cMessageEnvelope,
+        batch_entires: &mut Vec<BatchEntry>,
+    ) -> Result<(), S2cError> {
+        let body = envelope
+            .s2c_message
+            .body
+            .take()
+            .ok_or_else(|| S2cError::InvalidProtobuf {
+                protobuf_str: format!("{:?}", envelope.s2c_message),
+            })?;
+        match body {
+            s2c_message::Body::Follow(follow) => {
+                let follower_id =
+                    follow
+                        .node_identity
+                        .as_ref()
+                        .ok_or_else(|| S2cError::InvalidProtobuf {
+                            protobuf_str: format!("{:?}", follow),
+                        })?;
+                let mut replicator = Replicator::new(
+                    self.s2c_log.clone(),
+                    follower_id.clone(),
+                    self.s2c_options,
+                    self.context,
+                    self.commit_index_tx.subscribe(),
+                );
+                self.set_commit_index(self.commit_index);
+                replicator.update_follower_idx(follow.apply_index);
+                replicator.start().await;
+                self.replicators.insert(follower_id.clone(), replicator);
+                if let Err(_) = self
+                    .requests_tx
+                    .send(S2cMessageEnvelope {
+                        s2c_message: S2cMessage {
+                            correlation_id: envelope.s2c_message.correlation_id,
+                            body: Some(s2c_message::Body::FollowResponse(FollowResponse {})),
+                            error: None,
+                        },
+                        node_identity: self.node_identity_arc.clone(),
+                    })
+                    .await
+                {
+                    debug!("Failed sending follow response")
+                }
+            }
+            s2c_message::Body::StateRequest(state_request) => {
+                batch_entires.push(BatchEntry {
+                    body: state_request.body,
+                    request_id: state_request.request_id,
+                    internal: state_request.internal,
+                });
+            }
+
+            s2c_message::Body::ReadIndexRequest(_) => if self.s2c_options.leader_lease {},
+
+            s2c_message::Body::ReplicateResponse(replicate_response) => {
+                match self.replicators.get(&envelope.node_identity) {
+                    Some(replicator) => {
+                        replicator.update_follower_idx(replicate_response.apply_index)
+                    }
+                    None => {
+                        debug!(
+                            "Ignoring ReplicateResponse from unknown follower {:?}",
+                            envelope.s2c_message
+                        )
+                    }
+                }
+            }
+
+            _ => {
+                // Irrelevant - ignore
+            }
+        }
+        Ok(())
+    }
+
+    async fn discover_snapshot_index(
+        object_read_write: &ObjectReadWrite,
+        keys_resolver: &KeysResolver,
+    ) -> Result<Option<u64>, S2cError> {
+        let mut ls = object_read_write
+            .list(&Path::from(keys_resolver.snapshot_prefix()))
+            .await?;
+        ls.sort();
+        match ls.pop() {
+            Some(path) => {
+                let idx = path
+                    .filename()
+                    .ok_or_else(|| S2cError::InvalidPath(path.clone()))?
+                    .split("_")
+                    .nth(1)
+                    .ok_or_else(|| S2cError::InvalidPath(path.clone()))?;
+                return Ok(Some(idx.parse()?));
+            }
+            None => Ok(None),
+        }
+    }
+
+    async fn load_snapshot(
+        object_read_write: &ObjectReadWrite,
+        keys_resolver: &KeysResolver,
+        commands_tx: &Sender<S2cEvent>,
+        apply_index: u64,
+        epoch: u64,
+    ) -> Result<u64, S2cError> {
+        loop {
+            if let Some(snapshot_index) =
+                Self::discover_snapshot_index(&object_read_write, &keys_resolver).await?
+            {
+                if snapshot_index <= apply_index {
+                    return Ok(apply_index);
+                }
+                match object_read_write
+                    .get_as_stream(keys_resolver.snapshot(snapshot_index, epoch).into())
+                    .await
+                {
+                    Ok((stream, size)) => {
+                        if commands_tx
+                            .send(S2cEvent::SnapshotReady {
+                                payload: (
+                                    stream
+                                        .map_err(|e| S2cError::ObjectStoreError(e.into()))
+                                        .boxed(),
+                                    size,
+                                ),
+                                commit_index: snapshot_index,
+                            })
+                            .await
+                            .is_ok()
+                        {
+                            return Ok(snapshot_index);
+                        }
+
+                        return Ok(apply_index);
+                    }
+                    // Snapshot was just comapcted. We try to find a new one
+                    Err(Error::NotFound { .. }) => continue,
+                    Err(e) => return Err(S2cError::ObjectStoreError(e.into())),
+                }
+            }
+            return Ok(apply_index);
+        }
+    }
+
+    async fn catch_up(
+        object_read_write: &ObjectReadWrite,
+        keys_resolver: &KeysResolver,
+        apply_index: u64,
+        epoch: u64,
+        s2c_log: &S2cLog,
+        commands_tx: &Sender<S2cEvent>,
+    ) -> Result<u64, S2cError> {
+        let mut apply_index = Self::load_snapshot(
+            object_read_write,
+            keys_resolver,
+            commands_tx,
+            apply_index,
+            epoch,
+        )
+        .await?;
+
+        let mut replay = s2c_log.new_replay(apply_index + 1).await?;
+        replay.start();
+
+        while let Some(next) = replay.next().await.transpose()? {
+            let log_entry = LogEntry::decode(next)?;
+            apply_index = Self::send_log_entry(log_entry, commands_tx).await?;
+        }
+
+        Ok(apply_index)
+    }
+
+    async fn send_log_entry(log_entry: LogEntry, tx: &Sender<S2cEvent>) -> Result<u64, S2cError> {
+        let commit_index = log_entry
+            .leader_state
+            .as_ref()
+            .ok_or_else(|| S2cError::InvalidProtobuf {
+                protobuf_str: format!("{:?}", log_entry),
+            })?
+            .commit_index;
+        if let Err(_) = tx
+            .send(S2cEvent::LogEntryCommitted { entry: log_entry })
+            .await
+        {
+            return Err(S2cError::Interrupted);
+        }
+        return Ok(commit_index);
+    }
+
+    async fn drain_node_not_ready(
+        requests_tr: &mut Receiver<S2cMessageEnvelope>,
+        local_requests_tr: &mut UnboundedReceiver<S2cMessageEnvelope>,
+        requests_tx: &Sender<S2cMessageEnvelope>,
+        node_identity: Arc<NodeIdentity>,
+        apply_index: u64,
+        state: &FsmState,
+    ) -> Result<(), S2cError> {
+        while let (Some(msg), _) = Self::next_req(requests_tr, local_requests_tr).await {
+            let mut envelope: Option<S2cMessageEnvelope> = None;
+            if matches!(state, Leader) {
+                envelope = Some(S2cMessageEnvelope {
+                    s2c_message: S2cMessage {
+                        correlation_id: msg.s2c_message.correlation_id,
+                        body: None,
+                        error: Some(s2c::s2c_message::Error::LeaderStartingError(
+                            s2c::LeaderStartingError {},
+                        )),
+                    },
+                    node_identity: node_identity.clone(),
+                })
+            } else if let Some(s2c_message::Body::ReplicateRequest(_)) = msg.s2c_message.body {
+                envelope = Some(S2cMessageEnvelope {
+                    s2c_message: S2cMessage {
+                        correlation_id: msg.s2c_message.correlation_id,
+                        body: Some(s2c_message::Body::ReplicateResponse(ReplicateResponse {
+                            apply_index,
+                        })),
+                        error: None,
+                    },
+                    node_identity: Arc::from(node_identity.clone()),
+                });
+            }
+            if let Some(out) = envelope {
+                requests_tx
+                    .send(out)
+                    .await
+                    .or_else(|_| Err(S2cError::Interrupted))?;
+            }
+        }
+        Ok(())
     }
 }
 
-fn parse_leader_state(bytes: Bytes) -> LeaderState {
-    let entry = LogEntry::decode(bytes).expect("Invalid entry");
-    entry.leader_state.expect("Invalid entry")
+fn parse_leader_state(bytes: Bytes) -> Result<LeaderState, S2cError> {
+    let mut entry = LogEntry::decode(bytes)?;
+    entry
+        .leader_state
+        .take()
+        .ok_or_else(|| S2cError::InvalidProtobuf {
+            protobuf_str: format!("{:?}", entry),
+        })
 }

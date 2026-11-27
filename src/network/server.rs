@@ -4,8 +4,8 @@ use crate::network::error::ServerError;
 use crate::network::group_server::GroupServer;
 use crate::network::message_rw::{S2cMessageReader, write_bytes};
 use crate::network::server::ServerState::{Binding, Closed, NotBound, Ready};
-use crate::proto::io::s2c_message::Body;
-use crate::proto::io::{Handshake, NodeIdentity, S2cMessage};
+use crate::proto::s2c::s2c_message::Body;
+use crate::proto::s2c::{Handshake, NodeIdentity, S2cMessage};
 use std::collections::HashMap;
 use std::fmt;
 

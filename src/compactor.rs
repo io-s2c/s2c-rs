@@ -1,15 +1,6 @@
 use std::sync::Arc;
 
-use object_store::Error;
-use tokio::{
-    sync::watch::{Receiver, Sender, channel},
-    task::{JoinError, JoinHandle, id},
-};
-use tokio_util::{
-    sync::CancellationToken,
-    task::{TaskTracker, task_tracker},
-    time::FutureExt,
-};
+use tokio::sync::watch::{Receiver, Sender, channel};
 
 use crate::{error::S2cError, log::S2cLog, object_read_write::ObjectReadWrite};
 
@@ -44,7 +35,7 @@ impl Compactor {
                 Ok(_) => {
                     let idx = *self.compaction_index_rx.borrow_and_update();
                     if let Err(e) = self.s2c_log.delete_range(start_idx, idx).await {
-                        return Err(S2cError::NonTransientObjectStoreError(e));
+                        return Err(S2cError::ObjectStoreError(e.into()));
                     }
                     start_idx = idx;
                 }

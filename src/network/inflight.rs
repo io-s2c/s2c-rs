@@ -1,8 +1,7 @@
 use crate::network::error::ClientError;
-use crate::proto::io::S2cMessage;
+use crate::proto::s2c::S2cMessage;
 use std::collections::HashMap;
-use std::sync::Arc;
-use tokio::sync::{oneshot, RwLock};
+use tokio::sync::{RwLock, oneshot};
 
 #[derive(Default)]
 pub struct InflightRequests {

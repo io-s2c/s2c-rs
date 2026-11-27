@@ -1,5 +1,5 @@
 use crate::network::error::NetworkError;
-use crate::proto::io::S2cMessage;
+use crate::proto::s2c::S2cMessage;
 use async_trait::async_trait;
 use prost::Message;
 use std::collections::VecDeque;

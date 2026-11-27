@@ -1,5 +1,5 @@
+use crate::proto::s2c::{NodeIdentity, S2cMessage};
 use std::sync::Arc;
-use crate::proto::io::{NodeIdentity, S2cMessage};
 
 pub struct Context {
     s2c_group_id: String,
@@ -37,7 +37,10 @@ impl Context {
         let mut vec = vec![(Arc::from("s2c_group_id"), self.s2c_group_id.as_str())];
         if self.log_node_identity {
             vec.push((Arc::from("node_id"), self.node_identity.id.as_str()));
-            vec.push((Arc::from("node_address"), self.node_identity.address.as_str()));
+            vec.push((
+                Arc::from("node_address"),
+                self.node_identity.address.as_str(),
+            ));
             vec.push((Arc::from("node_port"), self.port_str.as_str()))
         }
         vec

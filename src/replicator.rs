@@ -1,35 +1,33 @@
 use crate::backoff::BackoffCounter;
 use crate::config::{S2cOptions, S2cRetryOptions};
 use crate::context::Context;
-use crate::fsm::MessageReaderFactory;
 use crate::log::S2cLog;
 use crate::network::client::S2cClient;
 use crate::network::error::ClientError;
-use crate::proto::io::s2c_message::Body;
-use crate::proto::io::{
+use crate::proto::s2c::s2c_message::Body;
+use crate::proto::s2c::{
     FollowerTooFarBehindError, LogEntry, NodeIdentity, ReplicateRequest, S2cMessage,
 };
 use prost::Message;
+use std::collections::VecDeque;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
-use tokio::sync::watch;
+use tokio::sync::watch::{self, Receiver};
+use tokio::task::JoinSet;
 use tokio_util::bytes::Bytes;
-use tokio_util::future::FutureExt;
 use tokio_util::sync::CancellationToken;
-use tokio_util::task::TaskTracker;
 use tracing::{debug, error};
 use uuid::Uuid;
 
 pub struct Replicator {
-    s2c_client: Arc<S2cClient>,
+    s2c_client: Option<S2cClient>,
     follower_node_identity: NodeIdentity,
     s2c_log: Arc<S2cLog>,
     s2c_options: &'static S2cOptions,
     cancellation_token: CancellationToken,
-    task_tracker: TaskTracker,
-    follower_index: u64,
+    follower_idx_tx: watch::Sender<u64>,
+    follower_idx_rx: watch::Receiver<u64>,
     commit_index_rx: Option<watch::Receiver<u64>>,
+    join_set: JoinSet<()>,
 }
 
 impl Replicator {
@@ -38,24 +36,24 @@ impl Replicator {
         follower_node_identity: NodeIdentity,
         s2c_options: &'static S2cOptions,
         context: &'static Context,
-        message_reader_factory: Arc<MessageReaderFactory>,
-        follower_index: u64,
         leader_index_rx: watch::Receiver<u64>,
     ) -> Self {
+        let (follower_idx_tx, _) = watch::channel(0);
         Self {
             s2c_log,
             follower_node_identity,
-            s2c_client: Arc::new(S2cClient::new(s2c_options, context, message_reader_factory)),
+            s2c_client: Some(S2cClient::new(s2c_options, context)),
             s2c_options,
-            follower_index,
             cancellation_token: CancellationToken::new(),
-            task_tracker: TaskTracker::new(),
             commit_index_rx: Some(leader_index_rx),
+            follower_idx_rx: follower_idx_tx.subscribe(),
+            follower_idx_tx,
+            join_set: JoinSet::new(),
         }
     }
 
-    pub fn replicated_index(&self) -> u64 {
-        self.follower_index
+    pub fn update_follower_idx(&self, apply_index: u64) {
+        self.follower_idx_tx.send_replace(apply_index);
     }
 
     pub fn follower_node_identity(&self) -> &NodeIdentity {
@@ -63,90 +61,104 @@ impl Replicator {
     }
     // Replicators are fire and forget and don't have return type.
     pub async fn start(&mut self) {
-        let s2c_client = self.s2c_client.clone();
+        let s2c_client = self.s2c_client.take().expect("Already taken");
         let s2c_log = self.s2c_log.clone();
         let node_id = self.follower_node_identity.clone();
         let s2c_options = self.s2c_options;
-        let start_index = self.follower_index;
-        let token = self.cancellation_token.clone();
         let leader_index_rx = self
             .commit_index_rx
             .take()
             .expect("leader_index_rx already taken");
-        self.task_tracker
-            .spawn(async move {
-                let work = async {
-                    if let Err(e) = Self::connect(&s2c_client, &node_id, &s2c_options.retry).await {
-                        error!("Couldn't connect to client {}", e);
-                        return;
-                    }
+        let cancellation_token = self.cancellation_token.clone();
+        self.join_set.spawn(async move {
+            match Self::connect(
+                s2c_client,
+                &node_id,
+                &s2c_options.retry,
+                cancellation_token.clone(),
+            )
+            .await
+            {
+                Err(e) => {
+                    error!("Couldn't connect to client {}", e);
+                    return;
+                }
+                Ok(client) => {
                     Self::replicate(
-                        &s2c_client,
+                        client,
                         s2c_log,
                         s2c_options,
-                        start_index,
                         leader_index_rx,
+                        cancellation_token,
+                        &node_id,
                     )
                     .await;
-                };
-            })
-            .with_cancellation_token(&self.cancellation_token)
-            .await;
+                }
+            }
+        });
     }
 
-    pub async fn stop(&self) {
+    pub async fn close(&mut self) {
         self.cancellation_token.cancel();
-        self.task_tracker.close();
-        self.task_tracker.wait().await;
-        self.s2c_client.close().await;
-        self.task_tracker.close();
-        self.task_tracker.wait().await;
+        while let Some(_) = self.join_set.join_next().await {}
     }
 
     async fn connect(
-        s2c_client: &S2cClient,
+        mut s2c_client: S2cClient,
         node_identity: &NodeIdentity,
         s2c_retry_options: &S2cRetryOptions,
-    ) -> Result<(), ClientError> {
+        cancellation_token: CancellationToken,
+    ) -> Result<S2cClient, ClientError> {
         let mut backoff = BackoffCounter::new(s2c_retry_options);
         loop {
-            match s2c_client.connect(node_identity).await {
-                Ok(_) => return Ok(()),
-                Err(e) => {
-                    debug!("Error while connecting..");
-                    if backoff.can_attempt() {
-                        backoff.await_attempt().await;
-                    } else {
-                        return Err(e);
+            tokio::select! {
+                _ = cancellation_token.cancelled() => {
+                    s2c_client.close().await;
+                    return Err(ClientError::NotConnected);
+                },
+                con = s2c_client.connect(node_identity) =>
+                    match con {
+                        Ok(_) => return Ok(s2c_client),
+                        Err(e) => {
+                            debug!("Error while connecting..");
+                            if backoff.can_attempt() {
+                                backoff.await_attempt().await;
+                            } else {
+                                return Err(e);
+                            }
+                        }
                     }
-                }
-            }
+
+            };
         }
     }
 
     async fn replicate(
-        s2c_client: &S2cClient,
+        mut s2c_client: S2cClient,
         s2c_log: Arc<S2cLog>,
         s2c_options: &S2cOptions,
-        follower_index: u64,
         mut leader_index_rx: watch::Receiver<u64>,
+        cancellation_token: CancellationToken,
+        node_identity: &NodeIdentity,
     ) {
-        let mut follower_index = follower_index;
+        leader_index_rx.changed().await;
+        let follower_idx = *leader_index_rx.borrow_and_update();
+
         loop {
-            match leader_index_rx.changed().await {
-                Ok(leader_index) => {
-                    let mut backoff = BackoffCounter::new(&s2c_options.retry);
-                    while follower_index <= *leader_index_rx.borrow_and_update() {
-                        let next_index = follower_index + 1;
+            tokio::select! {
+                _ = cancellation_token.cancelled() => {
+                    s2c_client.close().await;
+                    return;
+                },
+                c = leader_index_rx.changed() => match c {
+                    Ok(_) => {
+                        let mut backoff = BackoffCounter::new(&s2c_options.retry);
+                        let next_index = follower_idx + 1;
                         loop {
                             let bytes = match s2c_log.get_at(next_index).await {
                                 Ok(bytes) => bytes,
-
                                 Err(e) => {
-                                    error!(
-                                        "Error while reading log entry {:?}. Ending replicator",
-                                        e
-                                    );
+                                    error!("Error while reading log entry {:?}. Ending replicator", e);
                                     return;
                                 }
                             };
@@ -162,7 +174,7 @@ impl Replicator {
                                 None => S2cMessage {
                                     correlation_id: Uuid::new_v4().to_string(),
                                     body: Some(Body::ReplicateRequest(ReplicateRequest {
-                                        log_entry: Bytes::new(),
+                                        log_entry: Bytes::default(),
                                         follower_too_far_behind_error: Some(
                                             FollowerTooFarBehindError {},
                                         ),
@@ -173,35 +185,50 @@ impl Replicator {
 
                             match s2c_client
                                 .send(
-                                    msg.correlation_id.clone(),
                                     msg.encode_to_vec().into(),
                                     s2c_options.request_timeout_ms as usize,
                                 )
                                 .await
                             {
-                                Ok(response) => {
-                                    backoff = BackoffCounter::new(&s2c_options.retry);
-                                    if let Some(Body::ReplicateResponse(r)) = response.body {
-                                        follower_index = r.apply_index;
-                                        break;
-                                    }
-                                }
+                                Ok(()) => {}
                                 Err(e) => {
                                     error!("Error while replicating {:?}", e);
                                     if backoff.can_attempt() {
                                         backoff.await_attempt().await;
                                     } else {
-                                        return;
+                                        match Self::connect(
+                                            s2c_client,
+                                            node_identity,
+                                            &s2c_options.retry,
+                                            cancellation_token.clone(),
+                                        )
+                                        .await
+                                        {
+                                            Err(e) => {
+                                                error!("Couldn't connect to client {}", e);
+                                                return;
+                                            }
+                                            Ok(client) => {
+                                                s2c_client = client
+                                            }
+                                        }
                                     }
                                 }
                             }
                         }
                     }
-                }
-                Err(_) => {
-                    // channel closed
+
+                    Err(_) => {
+                        // channel closed
+                    }
                 }
             }
         }
     }
+}
+
+pub struct ReplicateQueue {
+    queue: VecDeque<LogEntry>,
+    size: usize,
+    last_received_index: u64,
 }

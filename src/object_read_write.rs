@@ -2,15 +2,16 @@ use crate::backoff::BackoffCounter;
 use crate::config::{S2cOptions, S2cRetryOptions};
 use crate::error::is_transient;
 use bytes::Bytes;
-use futures::StreamExt;
+use futures::stream::BoxStream;
+use futures::{Stream, StreamExt, TryStreamExt};
 use object_store::path::Path;
 use object_store::{
-    Attributes, Error, Extensions, ObjectStore, ObjectStoreExt, PutMode, PutOptions, PutPayload,
-    PutResult, TagSet, UpdateVersion,
+    Attributes, Error, Extensions, GetOptions, GetResult, ObjectMeta, ObjectStore, ObjectStoreExt,
+    PutMode, PutOptions, PutPayload, PutResult, TagSet, UpdateVersion,
 };
 use std::collections::HashSet;
+use std::io::ErrorKind::NotFound;
 use std::sync::Arc;
-use std::vec;
 use tokio_util::bytes;
 
 pub struct ObjectReadWrite {
@@ -91,12 +92,57 @@ impl ObjectReadWrite {
         .await
     }
 
-    pub async fn read(&self, path: Path) -> Result<Bytes, Error> {
+    pub async fn find(&self, path: Path) -> Result<Option<GetResult>, Error> {
+        let mut backoff_counter = BackoffCounter::new(&self.unlimited_retry);
+        loop {
+            match self
+                .object_store
+                .get_opts(&path, GetOptions::default().with_head(true))
+                .await
+            {
+                Ok(re) => return Ok(Some(re)),
+                Err(Error::NotFound { .. }) => {
+                    return Ok(None);
+                }
+                Err(e) => {
+                    if is_transient(&e) {
+                        backoff_counter.await_attempt().await;
+                    } else {
+                        return Err(e);
+                    }
+                }
+            }
+        }
+    }
+
+    pub async fn get_as_stream(
+        &self,
+        path: Path,
+    ) -> Result<(BoxStream<'static, Result<Bytes, Error>>, u64), Error> {
+        let mut backoff_counter = BackoffCounter::new(&self.unlimited_retry);
+        loop {
+            match self.object_store.get(&path).await {
+                Ok(re) => {
+                    let size = re.meta.size;
+                    return Ok((re.into_stream(), size));
+                }
+                Err(e) => {
+                    if is_transient(&e) {
+                        backoff_counter.await_attempt().await;
+                    } else {
+                        return Err(e);
+                    }
+                }
+            };
+        }
+    }
+
+    pub async fn get_bytes(&self, path: Path) -> Result<Bytes, Error> {
         let mut backoff_counter = BackoffCounter::new(&self.unlimited_retry);
         loop {
             let result = match self.object_store.get(&path).await {
                 Ok(re) => re.bytes().await,
-                Err(e) => Err(e),
+                Err(e) => return Err(e),
             };
             match result {
                 Ok(bytes) => return Ok(bytes),
@@ -111,22 +157,15 @@ impl ObjectReadWrite {
         }
     }
 
-    pub async fn first_under_prefix(&self, prefix: Path) -> Result<Option<Path>, Error> {
-        let mut backoff_counter = BackoffCounter::new(&self.unlimited_retry);
-        loop {
-            let mut stream = self.object_store.list(Some(&prefix));
-            match stream.next().await {
-                None => return Ok(None),
-                Some(Ok(obj)) => return Ok(Some(obj.location)),
-                Some(Err(e)) => {
-                    if is_transient(&e) {
-                        backoff_counter.await_attempt().await;
-                    } else {
-                        return Err(e);
-                    }
-                }
-            }
-        }
+    pub async fn list(&self, prefix: &Path) -> Result<Vec<Path>, Error> {
+        Ok(self
+            .object_store
+            .list(Some(&prefix))
+            .try_collect::<Vec<_>>()
+            .await?
+            .into_iter()
+            .map(|om| om.location)
+            .collect())
     }
 
     pub async fn delete(&self, mut paths: Vec<Path>) -> Result<(), Error> {
@@ -139,38 +178,35 @@ impl ObjectReadWrite {
         let mut last_err: Option<Error> = None;
 
         while backoff.can_attempt() {
-            loop {
-                let stream = tokio_stream::iter(paths.clone()).map(Ok).boxed();
+            let stream = tokio_stream::iter(paths.clone()).map(Ok).boxed();
 
-                let mut result_stream = self.object_store.delete_stream(stream);
-                while let Some(next) = result_stream.next().await {
-                    match next {
-                        Ok(p) => {
-                            deleted.insert(p);
+            let mut result_stream = self.object_store.delete_stream(stream);
+            while let Some(next) = result_stream.next().await {
+                match next {
+                    Ok(p) => {
+                        deleted.insert(p);
+                    }
+                    Err(Error::NotFound { .. }) => {
+                        // Ignore
+                    }
+                    Err(e) => {
+                        if !is_transient(&e) {
+                            return Err(e);
                         }
-                        Err(Error::NotFound { .. }) => {
-                            // Ignore
-                        }
-                        Err(e) => {
-                            if !is_transient(&e) {
-                                return Err(e);
-                            }
-                            last_err = Some(e);
-                        }
+                        last_err = Some(e);
                     }
                 }
-                if deleted.len().eq(&all_len) {
-                    return Ok(());
-                } else {
-                    paths.retain(|e| !deleted.contains(e));
-                    backoff.await_attempt().await;
-                    if let Some(err) = last_err {
-                        return Err(err);
-                    }
+            }
+            if deleted.len().eq(&all_len) {
+                return Ok(());
+            } else {
+                paths.retain(|e| !deleted.contains(e));
+                backoff.await_attempt().await;
+                if let Some(err) = last_err {
+                    return Err(err);
                 }
             }
         }
         Ok(())
     }
-
 }

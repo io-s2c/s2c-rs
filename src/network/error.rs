@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use thiserror::Error;
 
-use crate::network::{client::ClientState, server::ServerState};
+use crate::network::server::ServerState;
 
 #[derive(Error, Debug, Clone)]
 pub enum NetworkError {
@@ -18,8 +18,8 @@ pub enum NetworkError {
 
 #[derive(Error, Debug, Clone)]
 pub enum ClientError {
-    #[error("Wrong state {client_state}")]
-    WrongState { client_state: ClientState },
+    #[error("Client was connected but not closed properly. Mutst call close()")]
+    NotClosed,
     #[error("Network error: {err}")]
     NetworkError { err: NetworkError },
     #[error("Timeout")]
@@ -28,6 +28,8 @@ pub enum ClientError {
     NotConnected,
     #[error("Request timed out")]
     Timeout,
+    #[error("Buffer full")]
+    BufferFull,
 }
 
 #[derive(Error, Debug, Clone)]
